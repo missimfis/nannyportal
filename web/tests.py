@@ -1,14 +1,26 @@
+import os
+import struct
+import subprocess
+import sys
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
+import zlib
 
 import stripe
 from django.conf import settings
 from django.contrib.auth.models import Group, User
-from django.test import Client, TestCase, override_settings
+from django.core.cache import cache
+from django.core.exceptions import ValidationError
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.http import HttpResponse
+from django.test import Client, RequestFactory, SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
+from web.image_utils import process_profile_image
+from web.forms import ContactForm
+from web.middleware import SimpleRateLimitMiddleware
 from web.models import (
     Angabejob,
     Description,
@@ -19,13 +31,41 @@ from web.models import (
     Subscription,
     UserSubscription,
 )
+from web.tasks import geocode_search_term
 from web.utils import (
     _filter_users_by_distance,
+    _resolve_search_origin,
+    _search_geocode_cache_key,
     geocode_address,
     get_point,
     get_populated_nannys,
-    is_in_distance,
+    send_contact_email,
 )
+
+
+class ProductionConfigurationTests(SimpleTestCase):
+    def test_missing_secret_fails_even_when_bytecode_is_disabled(self):
+        repository_root = os.path.dirname(os.path.dirname(__file__))
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONPATH": repository_root,
+            "SECRET_KEY": "",
+            "DEBUG": "False",
+            "DJANGO_ALLOW_INSECURE_DEFAULTS": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+
+        result = subprocess.run(
+            [sys.executable, "-c", "import mysite.settings"],
+            cwd=repository_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SECRET_KEY must be set", result.stderr)
 
 
 @override_settings(
@@ -356,9 +396,114 @@ class AccountTests(TestCase):
     def test_logout_view_logs_user_out(self):
         self.assertIn("_auth_user_id", self.client.session)
 
-        self.client.get(reverse("web:logout_view"))
+        response = self.client.get(reverse("web:logout_view"))
+        self.assertEqual(response.status_code, 405)
+        self.assertIn("_auth_user_id", self.client.session)
+
+        self.client.post(reverse("web:logout_view"))
 
         self.assertNotIn("_auth_user_id", self.client.session)
+
+
+class RateLimitTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.factory = RequestFactory()
+
+    @override_settings(RATE_LIMIT_LOGIN="1/300", RATE_LIMIT_TRUSTED_PROXY_CIDRS=[])
+    def test_limit_uses_cache_counter(self):
+        middleware = SimpleRateLimitMiddleware(lambda request: HttpResponse())
+        first = self.factory.post(
+            "/accounts/login/",
+            REMOTE_ADDR="198.51.100.10",
+            HTTP_X_FORWARDED_FOR="203.0.113.99",
+        )
+        second = self.factory.post(
+            "/accounts/login/",
+            REMOTE_ADDR="198.51.100.10",
+            HTTP_X_FORWARDED_FOR="203.0.113.99",
+        )
+
+        self.assertEqual(middleware(first).status_code, 200)
+        self.assertEqual(middleware(second).status_code, 429)
+
+    @override_settings(RATE_LIMIT_LOGIN="1/300", RATE_LIMIT_TRUSTED_PROXY_CIDRS=[])
+    @patch("web.middleware.cache.add", side_effect=RuntimeError("cache unavailable"))
+    def test_cache_failure_rejects_limited_request(self, _cache_add):
+        middleware = SimpleRateLimitMiddleware(lambda request: HttpResponse())
+        request = self.factory.post(
+            "/accounts/login/",
+            REMOTE_ADDR="198.51.100.11",
+        )
+
+        with self.assertLogs("web.middleware", level="ERROR"):
+            response = middleware(request)
+        self.assertEqual(response.status_code, 503)
+
+    @override_settings(RATE_LIMIT_TRUSTED_PROXY_CIDRS=[])
+    def test_forwarded_ip_is_ignored_without_trusted_proxy(self):
+        request = self.factory.get(
+            "/",
+            REMOTE_ADDR="198.51.100.12",
+            HTTP_X_FORWARDED_FOR="203.0.113.1",
+        )
+
+        self.assertEqual(
+            SimpleRateLimitMiddleware._client_ip(request),
+            "198.51.100.12",
+        )
+
+    @override_settings(RATE_LIMIT_TRUSTED_PROXY_CIDRS=["10.0.0.0/8"])
+    def test_forwarded_ip_is_resolved_through_trusted_proxy_chain(self):
+        request = self.factory.get(
+            "/",
+            REMOTE_ADDR="10.0.0.1",
+            HTTP_X_FORWARDED_FOR="198.51.100.12, 10.0.0.2",
+        )
+
+        self.assertEqual(
+            SimpleRateLimitMiddleware._client_ip(request),
+            "198.51.100.12",
+        )
+
+
+class ContactFormTests(SimpleTestCase):
+    def test_message_length_is_bounded(self):
+        form = ContactForm(data={
+            "email": "sender@example.com",
+            "message": "a" * 5001,
+        })
+
+        self.assertFalse(form.is_valid())
+        self.assertIn("message", form.errors)
+
+
+class ImageUploadValidationTests(TestCase):
+    def test_rejects_image_above_pixel_limit(self):
+        ihdr = struct.pack(">IIBBBBB", 5001, 5000, 8, 2, 0, 0, 0)
+        chunk = b"IHDR" + ihdr
+        image_bytes = (
+            b"\x89PNG\r\n\x1a\n"
+            + struct.pack(">I", len(ihdr))
+            + chunk
+            + struct.pack(">I", zlib.crc32(chunk) & 0xFFFFFFFF)
+        )
+        idat = zlib.compress(b"\x00")
+        image_bytes += (
+            struct.pack(">I", len(idat))
+            + b"IDAT"
+            + idat
+            + struct.pack(">I", zlib.crc32(b"IDAT" + idat) & 0xFFFFFFFF)
+        )
+        uploaded_file = SimpleUploadedFile(
+            "large.png",
+            image_bytes,
+            content_type="image/png",
+        )
+
+        with self.assertRaises(ValidationError) as error:
+            process_profile_image(uploaded_file)
+        self.assertIn("Bildauflösung ist zu groß.", error.exception.messages)
 
 
 @override_settings(
@@ -453,26 +598,73 @@ class SearchPerformanceTests(TestCase):
 
         geocode.assert_called_once_with("zürich", timeout=2)
 
+    @override_settings(CELERY_BROKER_URL="")
+    @patch("web.utils.get_point")
+    def test_search_does_not_geocode_synchronously(self, get_point):
+        self.assertEqual(_resolve_search_origin("Zürich"), (0.0, 0.0))
+        get_point.assert_not_called()
+
+    @override_settings(CELERY_BROKER_URL="redis://localhost:6379/0")
+    @patch("web.tasks.geocode_search_term.delay")
+    def test_search_queues_geocode_once_on_cache_miss(self, enqueue):
+        cache_key = _search_geocode_cache_key("zürich")
+        cache.delete(cache_key)
+        cache.delete(f"{cache_key}:pending")
+
+        self.assertEqual(_resolve_search_origin("Zürich"), (0.0, 0.0))
+        self.assertEqual(_resolve_search_origin("Zürich"), (0.0, 0.0))
+
+        enqueue.assert_called_once_with("zürich")
+
+    @patch("web.utils._get_geolocator")
+    def test_geocode_task_caches_result_and_clears_pending_lock(self, get_geolocator):
+        query = "lausanne"
+        cache_key = _search_geocode_cache_key(query)
+        cache.set(f"{cache_key}:pending", True, timeout=60)
+        get_geolocator.return_value.geocode.return_value = SimpleNamespace(
+            latitude=46.5197,
+            longitude=6.6323,
+        )
+
+        geocode_search_term.run(query)
+
+        self.assertEqual(cache.get(cache_key), (46.5197, 6.6323))
+        self.assertIsNone(cache.get(f"{cache_key}:pending"))
+
+    @override_settings(
+        CELERY_BROKER_URL="redis://localhost:6379/0",
+        EMAIL_BACKEND="django.core.mail.backends.smtp.EmailBackend",
+        DEFAULT_FROM_EMAIL="info@example.com",
+    )
+    @patch("web.tasks.deliver_email.delay")
+    def test_contact_email_is_queued(self, enqueue):
+        with patch("web.utils.E_MAIL_ADDR", "info@example.com"):
+            send_contact_email("sender@example.com", "A message")
+
+        enqueue.assert_called_once_with(
+            "Kontaktformular Anfrage nanny25.ch",
+            "sender@example.com: A message",
+            "info@example.com",
+            ["info@example.com"],
+            None,
+        )
+
     @patch("web.utils.get_point", return_value=(47.3769, 8.5417))
     def test_distance_search_narrows_candidates(self, _get_point):
         near = self.create_nanny("near@example.com")
         self.create_nanny("far@example.com", lat=48.2, lon=11.5)
         nannys = User.objects.filter(groups__name="Nanny")
 
-        with patch(
-            "web.utils.is_in_distance",
-            wraps=is_in_distance,
-        ) as distance_check:
-            result = _filter_users_by_distance(
-                nannys,
-                Profil,
-                "Nanny",
-                "Zürich",
-                10,
-            )
+        result = _filter_users_by_distance(
+            nannys,
+            Profil,
+            "Nanny",
+            "Zürich",
+            10,
+        )
 
-        self.assertEqual(list(result), [near])
-        self.assertEqual(distance_check.call_count, 1)
+        with self.assertNumQueries(1):
+            self.assertEqual(list(result), [near])
 
     def test_populated_nannys_use_batched_queries(self):
         for number in range(3):

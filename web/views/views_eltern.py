@@ -192,7 +192,7 @@ def startseiteeltern(request):
     profileltern = _get_parent_profile_or_404(currentuser)
     term = request.POST.get('term') if request.method == 'POST' else None
 
-    nannys_qs = get_relevant_nannys(request, public_only=True, fallback_profile=profileltern)
+    nannys_qs = get_relevant_nannys(request, public_only=True)
     if (term is None or term == '') and not request.method == 'POST':
         term = profileltern.ort
 

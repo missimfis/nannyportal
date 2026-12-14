@@ -1,5 +1,6 @@
 import io
 import os
+import warnings
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
@@ -24,6 +25,7 @@ def process_profile_image(uploaded_file, max_bytes=None, max_size=(1024, 1024)):
         return None
 
     max_bytes = max_bytes or getattr(settings, 'PROFILE_IMAGE_MAX_BYTES', 5 * 1024 * 1024)
+    max_pixels = getattr(settings, 'PROFILE_IMAGE_MAX_PIXELS', 25_000_000)
     size = getattr(uploaded_file, 'size', None)
     if size is not None and size > max_bytes:
         raise ValidationError('Bilddatei ist zu groß.')
@@ -46,13 +48,25 @@ def process_profile_image(uploaded_file, max_bytes=None, max_size=(1024, 1024)):
         raise ValidationError('Bilddatei ist zu groß.')
 
     try:
-        img = Image.open(io.BytesIO(data))
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', Image.DecompressionBombWarning)
+            img = Image.open(io.BytesIO(data))
+        if img.width * img.height > max_pixels:
+            raise ValidationError('Bildauflösung ist zu groß.')
         img.verify()
+    except ValidationError:
+        raise
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning):
+        raise ValidationError('Bildauflösung ist zu groß.')
     except Exception:
         raise ValidationError('Bitte eine gültige Bilddatei hochladen.')
 
     try:
-        img = Image.open(io.BytesIO(data))
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', Image.DecompressionBombWarning)
+            img = Image.open(io.BytesIO(data))
+        if img.width * img.height > max_pixels:
+            raise ValidationError('Bildauflösung ist zu groß.')
         img = ImageOps.exif_transpose(img)
         fmt = (img.format or 'JPEG').upper()
         if fmt == 'JPG':
@@ -88,6 +102,8 @@ def process_profile_image(uploaded_file, max_bytes=None, max_size=(1024, 1024)):
         content = out.getvalue()
     except ValidationError:
         raise
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning):
+        raise ValidationError('Bildauflösung ist zu groß.')
     except Exception:
         raise ValidationError('Bild konnte nicht verarbeitet werden.')
 

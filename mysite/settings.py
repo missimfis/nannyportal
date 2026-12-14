@@ -27,20 +27,20 @@ def env_list(name, default=""):
 
 
 # SECURITY WARNING: keep the secret key used in production secret!
+DEBUG = env_bool("DEBUG", False)
 SECRET_KEY = os.getenv("SECRET_KEY")
 if not SECRET_KEY:
-    if env_bool("DJANGO_ALLOW_INSECURE_DEFAULTS", False) or os.getenv("PYTHONDONTWRITEBYTECODE") == "1":
-        # Development/CI convenience only. Production must set SECRET_KEY.
+    if DEBUG and env_bool("DJANGO_ALLOW_INSECURE_DEFAULTS", False):
         SECRET_KEY = "django-insecure-change-me"
     else:
         raise ImproperlyConfigured("SECRET_KEY must be set")
 
-# SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = env_bool("DEBUG", False)
-
 # Hosts / proxy / CSRF
 ALLOWED_HOSTS = env_list("ALLOWED_HOSTS", "localhost,127.0.0.1")
 CSRF_TRUSTED_ORIGINS = env_list("CSRF_TRUSTED_ORIGINS", "")
+RATE_LIMIT_TRUSTED_PROXY_CIDRS = env_list("RATE_LIMIT_TRUSTED_PROXY_CIDRS")
+if not DEBUG and not os.getenv("ALLOWED_HOSTS"):
+    raise ImproperlyConfigured("ALLOWED_HOSTS must be set in production")
 
 # Only enable when the reverse proxy strips/sets X-Forwarded-Proto consistently.
 if env_bool("SECURE_PROXY_SSL_HEADER_ENABLED", False):
@@ -48,7 +48,7 @@ if env_bool("SECURE_PROXY_SSL_HEADER_ENABLED", False):
 USE_X_FORWARDED_HOST = env_bool("USE_X_FORWARDED_HOST", False)
 
 # HTTPS / cookies
-SECURE_SSL_REDIRECT = env_bool("SECURE_SSL_REDIRECT", False)
+SECURE_SSL_REDIRECT = env_bool("SECURE_SSL_REDIRECT", not DEBUG)
 SESSION_COOKIE_SECURE = env_bool("SESSION_COOKIE_SECURE", not DEBUG)
 CSRF_COOKIE_SECURE = env_bool("CSRF_COOKIE_SECURE", not DEBUG)
 SESSION_COOKIE_HTTPONLY = True
@@ -57,7 +57,7 @@ SESSION_COOKIE_SAMESITE = os.getenv("SESSION_COOKIE_SAMESITE", "Lax")
 CSRF_COOKIE_SAMESITE = os.getenv("CSRF_COOKIE_SAMESITE", "Lax")
 SESSION_COOKIE_AGE = int(os.getenv("SESSION_COOKIE_AGE", str(60 * 60 * 8)))  # 8h default
 SESSION_EXPIRE_AT_BROWSER_CLOSE = env_bool("SESSION_EXPIRE_AT_BROWSER_CLOSE", False)
-SESSION_SAVE_EVERY_REQUEST = env_bool("SESSION_SAVE_EVERY_REQUEST", True)
+SESSION_SAVE_EVERY_REQUEST = env_bool("SESSION_SAVE_EVERY_REQUEST", False)
 CSRF_COOKIE_AGE = int(os.getenv("CSRF_COOKIE_AGE", str(60 * 60 * 8)))
 CSRF_USE_SESSIONS = env_bool("CSRF_USE_SESSIONS", False)
 PASSWORD_RESET_TIMEOUT = int(os.getenv("PASSWORD_RESET_TIMEOUT", str(60 * 60)))
@@ -75,6 +75,7 @@ FILE_UPLOAD_PERMISSIONS = 0o640
 FILE_UPLOAD_MAX_MEMORY_SIZE = int(os.getenv("FILE_UPLOAD_MAX_MEMORY_SIZE", str(5 * 1024 * 1024)))
 DATA_UPLOAD_MAX_MEMORY_SIZE = int(os.getenv("DATA_UPLOAD_MAX_MEMORY_SIZE", str(10 * 1024 * 1024)))
 PROFILE_IMAGE_MAX_BYTES = int(os.getenv("PROFILE_IMAGE_MAX_BYTES", str(5 * 1024 * 1024)))
+PROFILE_IMAGE_MAX_PIXELS = int(os.getenv("PROFILE_IMAGE_MAX_PIXELS", "25000000"))
 
 # Email
 EMAIL_HOST = os.getenv("EMAIL_HOST", "")
@@ -155,6 +156,19 @@ else:
         }
     }
 
+if not DEBUG and DB_ENGINE != "django.db.backends.postgresql":
+    raise ImproperlyConfigured("Production deployments must configure PostgreSQL")
+if not DEBUG:
+    missing_database_settings = [
+        name for name in ("DB_NAME", "DB_USER", "DB_PASSWORD", "DB_HOST")
+        if not os.getenv(name)
+    ]
+    if missing_database_settings:
+        raise ImproperlyConfigured(
+            "Production database settings are missing: "
+            + ", ".join(missing_database_settings)
+        )
+
 AUTH_PASSWORD_VALIDATORS = [
     {'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator'},
     {'NAME': 'django.contrib.auth.password_validation.MinimumLengthValidator'},
@@ -192,6 +206,20 @@ CACHES = {
         'LOCATION': os.getenv('CACHE_LOCATION', 'nannyportal-ratelimit'),
     }
 }
+CACHE_BACKEND = CACHES['default']['BACKEND']
+if not DEBUG and CACHE_BACKEND != "django.core.cache.backends.redis.RedisCache":
+    raise ImproperlyConfigured("Production deployments must configure the shared Redis cache backend")
+CACHE_LOCATION = CACHES['default']['LOCATION']
+if not DEBUG and not str(CACHE_LOCATION).startswith(("redis://", "rediss://")):
+    raise ImproperlyConfigured("Production deployments must set CACHE_LOCATION to a Redis URL")
+
+CELERY_BROKER_URL = os.getenv("CELERY_BROKER_URL", "")
+CELERY_TASK_SERIALIZER = "json"
+CELERY_ACCEPT_CONTENT = ["json"]
+CELERY_TASK_ACKS_LATE = True
+CELERY_TASK_REJECT_ON_WORKER_LOST = True
+if not DEBUG and not CELERY_BROKER_URL.startswith(("redis://", "rediss://")):
+    raise ImproperlyConfigured("Production deployments must configure a Redis CELERY_BROKER_URL")
 
 # Simple in-app rate limiting defaults (requests per window seconds)
 RATE_LIMIT_LOGIN = os.getenv('RATE_LIMIT_LOGIN', '10/300')
@@ -199,6 +227,7 @@ RATE_LIMIT_PASSWORD_RESET = os.getenv('RATE_LIMIT_PASSWORD_RESET', '5/900')
 RATE_LIMIT_SIGNUP = os.getenv('RATE_LIMIT_SIGNUP', '10/3600')
 RATE_LIMIT_CONTACT = os.getenv('RATE_LIMIT_CONTACT', '10/3600')
 RATE_LIMIT_MESSAGE = os.getenv('RATE_LIMIT_MESSAGE', '60/300')
+RATE_LIMIT_SEARCH = os.getenv('RATE_LIMIT_SEARCH', '30/300')
 
 # Geocoding: keep off request path by default
 GEOCODE_ON_SAVE = env_bool('GEOCODE_ON_SAVE', False)

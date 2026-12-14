@@ -15,7 +15,7 @@ RUN pip install --no-cache-dir --upgrade pip \
 
 COPY . .
 # A throwaway key is enough for collectstatic; real secrets come from the environment at runtime.
-RUN SECRET_KEY=collectstatic-only python manage.py collectstatic --noinput
+RUN SECRET_KEY=collectstatic-only DEBUG=1 python manage.py collectstatic --noinput
 
 USER app
 
