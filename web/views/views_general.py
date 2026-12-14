@@ -31,6 +31,7 @@ PUBLIC_SIGNUP_GROUPS = {
 }
 
 
+@require_POST
 def logout_view(request):
     logout(request)
     return redirect(index_site)

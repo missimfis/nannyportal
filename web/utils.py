@@ -1,12 +1,14 @@
+import hashlib
 import logging
 import math
-import threading
 
 from django.conf import settings
 from django.contrib.auth.models import User
+from django.core.cache import cache
 from django.core.mail import EmailMultiAlternatives
 from django.core.paginator import Paginator
-from django.db.models import Q
+from django.db.models import ExpressionWrapper, F, FloatField, Q, Value
+from django.db.models.functions import ACos, Cos, Least, Power, Radians, Sin
 from django.shortcuts import get_object_or_404
 from django.template.loader import render_to_string
 from geopy.distance import geodesic
@@ -29,6 +31,8 @@ logger = logging.getLogger(__name__)
 
 E_MAIL_ADDR = getattr(settings, 'DEFAULT_FROM_EMAIL', 'info@nanny25.ch')
 KM_PER_DEGREE_LATITUDE = 111.32
+EARTH_RADIUS_KM = 6371.0088
+SEARCH_GEOCODE_CACHE_SECONDS = 24 * 60 * 60
 DEFAULT_PROFILE_IMAGE = Profilbild._meta.get_field('bild').get_default()
 
 
@@ -159,6 +163,7 @@ def _get_search_params(request):
     distance = request.POST.get('distance')
     if not term or distance in (None, ''):
         return None, None
+    term = term[:100]
     try:
         distance_km = float(distance)
     except (TypeError, ValueError):
@@ -170,37 +175,72 @@ def _get_search_params(request):
     return term, distance_km
 
 
-def _resolve_search_origin(term, fallback_profile=None):
-    point = get_point(term)
-    if point != (0.0, 0.0):
-        return point
-    # fallback to profile's existing (already geocoded) coords; no external geocode here
-    if fallback_profile is not None:
-        lat = float(getattr(fallback_profile, 'lat', 0.0) or 0.0)
-        lon = float(getattr(fallback_profile, 'lon', 0.0) or 0.0)
-        if lat != 0.0 or lon != 0.0:
-            return (lat, lon)
+def _resolve_search_origin(term):
+    query = str(term).strip().lower()
+    cache_key = _search_geocode_cache_key(query)
+    try:
+        point = cache.get(cache_key)
+        if point is not None:
+            return tuple(point)
+        pending_key = f'{cache_key}:pending'
+        if settings.CELERY_BROKER_URL and cache.add(
+            pending_key,
+            True,
+            timeout=60,
+        ):
+            from .tasks import geocode_search_term
+            try:
+                geocode_search_term.delay(query)
+            except Exception:
+                cache.delete(pending_key)
+                raise
+    except Exception:
+        logger.exception("Could not read or enqueue search geocoding")
+
+    # Keep search responsive while the background geocoder warms its cache.
     return (0.0, 0.0)
+
+
+def _search_geocode_cache_key(query):
+    digest = hashlib.sha256(query.encode('utf-8')).hexdigest()
+    return f'geocode:search:{digest}'
 
 
 def _filter_user_ids_by_distance(profile_qs, origin, distance_km):
     lat_min, lat_max, lon_min, lon_max = _bounding_box(origin, distance_km)
-    candidates = profile_qs.filter(
+    latitude = ExpressionWrapper(F('lat'), output_field=FloatField())
+    longitude = ExpressionWrapper(F('lon'), output_field=FloatField())
+    origin_lat = Value(math.radians(origin[0]), output_field=FloatField())
+    delta_lat = Radians(latitude) - origin_lat
+    delta_lon = Radians(
+        longitude - Value(origin[1], output_field=FloatField())
+    )
+    sin_delta_lat = Sin(delta_lat / Value(2.0))
+    sin_delta_lon = Sin(delta_lon / Value(2.0))
+    haversine = ExpressionWrapper(
+        Power(sin_delta_lat, Value(2.0))
+        + Cos(origin_lat) * Cos(Radians(latitude))
+        * Power(sin_delta_lon, Value(2.0)),
+        output_field=FloatField(),
+    )
+    central_angle = ACos(
+        Value(1.0) - Value(2.0) * Least(Value(1.0), haversine)
+    )
+    distance = ExpressionWrapper(
+        Value(2 * EARTH_RADIUS_KM) * central_angle,
+        output_field=FloatField(),
+    )
+    return profile_qs.filter(
         lat__gte=lat_min, lat__lte=lat_max,
         lon__gte=lon_min, lon__lte=lon_max,
-    ).exclude(lat=0, lon=0).values_list('user_id', 'lat', 'lon')
-
-    user_ids = []
-    for user_id, lat, lon in candidates:
-        try:
-            if is_in_distance(origin, (float(lat), float(lon)), distance_km):
-                user_ids.append(user_id)
-        except Exception:
-            continue
-    return user_ids
+    ).exclude(lat=0, lon=0).annotate(
+        distance_km=distance,
+    ).filter(
+        distance_km__lte=distance_km,
+    ).values_list('user_id', flat=True)
 
 
-def get_relevant_nannys(request, *, public_only=True, fallback_profile=None):
+def get_relevant_nannys(request, *, public_only=True):
     qs = User.objects.filter(groups__name='Nanny', is_active=True)
     profiles = Profil.objects.filter(user__in=qs)
     if public_only:
@@ -210,19 +250,17 @@ def get_relevant_nannys(request, *, public_only=True, fallback_profile=None):
     qs = qs.order_by('-last_login', '-id')
     if term is None:
         return qs
-    origin = _resolve_search_origin(term, fallback_profile=fallback_profile)
+    origin = _resolve_search_origin(term)
     if origin == (0.0, 0.0):
         # Fallback: coarse text match, no external geocoding required
         return qs.filter(
             Q(profil__ort__icontains=term) | Q(profil__plz__icontains=term)
         ).order_by('-last_login', '-id')
     user_ids = _filter_user_ids_by_distance(profiles, origin, distance_km)
-    if not user_ids:
-        return qs.none()
     return qs.filter(pk__in=user_ids).order_by('-last_login', '-id')
 
 
-def get_relevant_parents(request, *, public_only=True, fallback_profile=None):
+def get_relevant_parents(request, *, public_only=True):
     qs = User.objects.filter(groups__name='Eltern', is_active=True)
     profiles = Profileltern.objects.filter(user__in=qs)
     if public_only:
@@ -232,14 +270,12 @@ def get_relevant_parents(request, *, public_only=True, fallback_profile=None):
     qs = qs.order_by('-last_login', '-id')
     if term is None:
         return qs
-    origin = _resolve_search_origin(term, fallback_profile=fallback_profile)
+    origin = _resolve_search_origin(term)
     if origin == (0.0, 0.0):
         return qs.filter(
             Q(profileltern__ort__icontains=term) | Q(profileltern__plz__icontains=term)
         ).order_by('-last_login', '-id')
     user_ids = _filter_user_ids_by_distance(profiles, origin, distance_km)
-    if not user_ids:
-        return qs.none()
     return qs.filter(pk__in=user_ids).order_by('-last_login', '-id')
 
 
@@ -363,21 +399,26 @@ def _send_email_message(message):
         except Exception:
             logger.exception('Email send failed (sync dev backend)')
         return
-    # Durable queueing not configured in-repo; send in background thread best-effort with logging.
-    def _runner():
-        try:
-            message.send(fail_silently=False)
-        except Exception:
-            logger.exception('Email send failed')
+    if not settings.CELERY_BROKER_URL:
+        message.send(fail_silently=False)
+        return
 
-    try:
-        t = threading.Thread(target=_runner, daemon=True)
-        t.start()
-    except Exception:
-        try:
-            message.send(fail_silently=False)
-        except Exception:
-            logger.exception('Email send failed (fallback sync)')
+    from .tasks import deliver_email
+
+    html_message = next(
+        (
+            content for content, mimetype in message.alternatives
+            if mimetype == 'text/html'
+        ),
+        None,
+    )
+    deliver_email.delay(
+        message.subject,
+        message.body,
+        message.from_email,
+        message.to,
+        html_message,
+    )
 
 
 def send_new_user_email_jobsearch(to_user):
@@ -446,6 +487,4 @@ def _filter_users_by_distance(queryset, profile_model, group_name, term, distanc
         return queryset.none()
     profiles = profile_model.objects.filter(user__groups__name=group_name)
     user_ids = _filter_user_ids_by_distance(profiles, point1, distance_km)
-    if not user_ids:
-        return queryset.none()
     return queryset.filter(pk__in=user_ids)

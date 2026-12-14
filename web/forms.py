@@ -218,7 +218,15 @@ class ProfilbildForm(forms.ModelForm):
 
 class ContactForm(forms.Form):
     email = forms.EmailField(label='E-Mail', max_length=254)
-    message = forms.CharField(label='Nachricht', widget=forms.Textarea(attrs={'rows': 5, 'class': 'form-control', 'placeholder': 'Nachricht'}))
+    message = forms.CharField(
+        label='Nachricht',
+        max_length=5000,
+        widget=forms.Textarea(attrs={
+            'rows': 5,
+            'class': 'form-control',
+            'placeholder': 'Nachricht',
+        }),
+    )
 
     def clean_email(self):
         return (self.cleaned_data.get('email') or '').strip().lower()

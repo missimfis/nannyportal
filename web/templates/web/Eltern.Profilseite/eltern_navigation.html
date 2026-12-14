@@ -15,7 +15,12 @@
 <li class="nav-item"><a href="{% url 'web:einstellungen' %}"
                 class="nav-link {% if url_name == 'einstellungen' %}active{% endif %}">{% translate 'Einstellungen' %}</a>
 </li>
-<li class="nav-item"><a href="{% url 'web:logout_view' %}" class="nav-link">{% translate 'Ausloggen' %}</a></li>
+<li class="nav-item">
+    <form action="{% url 'web:logout_view' %}" method="post">
+        {% csrf_token %}
+        <button type="submit" class="nav-link">{% translate 'Ausloggen' %}</button>
+    </form>
+</li>
 <li class="nav-item">
         <form action="{% url 'set_language' %}" id="language-form" method="post">{% csrf_token %}
             <input name="next" type="hidden" value="{{ redirect_to }}">
